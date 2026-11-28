@@ -1,0 +1,817 @@
+name: Build KidGuard APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          set -e
+          mkdir -p app
+          cat > app/build.gradle <<'KGEOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.kidguard.app'
+              compileSdk 34
+              signingConfigs {
+                  debug {
+                      storeFile file('../kidguard.jks')
+                      storePassword 'kidguard'
+                      keyAlias 'kidguard'
+                      keyPassword 'kidguard'
+                  }
+              }
+              defaultConfig {
+                  applicationId 'com.kidguard.app'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName '2.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          KGEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'KGEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="KidGuard"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".GuardService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+                  <receiver
+                      android:name=".AdminReceiver"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_DEVICE_ADMIN">
+                      <meta-data
+                          android:name="android.app.device_admin"
+                          android:resource="@xml/device_admin" />
+                      <intent-filter>
+                          <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          KGEOF
+          mkdir -p app/src/main/java/com/kidguard/app
+          cat > app/src/main/java/com/kidguard/app/AdminReceiver.kt <<'KGEOF'
+          package com.kidguard.app
+
+          import android.app.admin.DeviceAdminReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class AdminReceiver : DeviceAdminReceiver() {
+              override fun onDisableRequested(context: Context, intent: Intent): CharSequence =
+                  "KidGuard protection will stop working."
+          }
+          KGEOF
+          mkdir -p app/src/main/java/com/kidguard/app
+          cat > app/src/main/java/com/kidguard/app/GuardService.kt <<'KGEOF'
+          package com.kidguard.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Context
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          object Store {
+              private fun sp(c: Context) = c.getSharedPreferences("kg", Context.MODE_PRIVATE)
+              private fun hash(pin: String): String =
+                  java.security.MessageDigest.getInstance("SHA-256")
+                      .digest(("kg-salt-" + pin).toByteArray())
+                      .joinToString("") { "%02x".format(it) }
+
+              fun hasPin(c: Context) = sp(c).contains("pin")
+              fun setPin(c: Context, pin: String) = sp(c).edit().putString("pin", hash(pin)).apply()
+              fun checkPin(c: Context, pin: String) = sp(c).getString("pin", null) == hash(pin)
+              fun unlock(c: Context) = sp(c).edit().putLong("until", System.currentTimeMillis() + 10 * 60_000L).apply()
+              fun lock(c: Context) = sp(c).edit().putLong("until", 0L).apply()
+              fun isUnlocked(c: Context) = System.currentTimeMillis() < sp(c).getLong("until", 0L)
+              fun blockShorts(c: Context) = sp(c).getBoolean("shorts", true)
+              fun setBlockShorts(c: Context, v: Boolean) = sp(c).edit().putBoolean("shorts", v).apply()
+              fun channels(c: Context): List<String> =
+                  sp(c).getString("channels", "")!!.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+              fun setChannels(c: Context, raw: String) = sp(c).edit().putString("channels", raw).apply()
+              fun debugText(c: Context): String =
+                  sp(c).getString("dbg", "Nothing captured yet. Open YouTube, open a video, then come back here.")!!
+              fun setDebugText(c: Context, s: String) = sp(c).edit().putString("dbg", s).apply()
+          }
+
+          class GuardService : AccessibilityService() {
+
+              // ---- Editable detection lists (the parts that may need tuning after YouTube updates) ----
+              private val ytPkg = "com.google.android.youtube"
+              private val shortsIds = listOf("reel_player_page_container", "reel_recycler", "reel_watch", "shorts_player", "shorts_container")
+              private val pageIds = listOf("watch_while", "watch_player", "channel_page", "c4_")
+              // -----------------------------------------------------------------------------------------
+
+              private var lastScan = 0L
+              private var lastAct = 0L
+              private var lastDbg = ""
+              private val recent = mutableListOf<Long>()
+
+              override fun onInterrupt() {}
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  val pkg = e?.packageName?.toString() ?: return
+                  val isYt = pkg == ytPkg
+                  val isSys = pkg.contains("settings") || pkg.contains("packageinstaller") || pkg.contains("permissioncontroller")
+                  if (!isYt && !isSys) return
+
+                  val now = System.currentTimeMillis()
+                  if (now - lastScan < 200) return
+                  lastScan = now
+
+                  val root = rootInActiveWindow ?: return
+                  if (root.packageName?.toString() != pkg) return
+
+                  if (isSys) {
+                      if (!Store.isUnlocked(this) && touchesUs(root)) kick(true)
+                      return
+                  }
+
+                  record(root)
+                  if (Store.blockShorts(this) && inShorts(root)) { kick(false); return }
+                  val chans = Store.channels(this)
+                  if (chans.isNotEmpty() && hitsChannel(root, chans)) {
+                      if (now - lastAct < 600) return
+                      if (closeMini(root)) { lastAct = now; return }
+                      kick(false)
+                  }
+              }
+
+              private fun walk(n: AccessibilityNodeInfo?, depth: Int, f: (AccessibilityNodeInfo) -> Boolean): Boolean {
+                  if (n == null || depth > 40) return false
+                  if (f(n)) return true
+                  for (i in 0 until n.childCount) {
+                      if (walk(n.getChild(i), depth + 1, f)) return true
+                  }
+                  return false
+              }
+
+              private fun inShorts(root: AccessibilityNodeInfo): Boolean = walk(root, 0) { n ->
+                  val id = n.viewIdResourceName ?: ""
+                  val idHit = id.isNotEmpty() && shortsIds.any { id.contains(it) }
+                  val tabHit = n.isSelected && (
+                      "Shorts".equals(n.contentDescription?.toString(), true) ||
+                      "Shorts".equals(n.text?.toString(), true))
+                  idHit || tabHit
+              }
+
+              // A channel is "hit" when (a) a Subscribe button for it is on screen, or
+              // (b) we are on a video/channel page and its name appears as a standalone label.
+              private fun hitsChannel(root: AccessibilityNodeInfo, chans: List<String>): Boolean {
+                  val wanted = chans.map { it.trim().removePrefix("@").lowercase() }.filter { it.isNotEmpty() }
+                  if (wanted.isEmpty()) return false
+                  var onPage = false
+                  var subHit = false
+                  val seen = mutableListOf<String>()
+                  walk(root, 0) { n ->
+                      val id = n.viewIdResourceName ?: ""
+                      if (id.isNotEmpty() && pageIds.any { id.contains(it) }) onPage = true
+                      val t = n.text?.toString()?.trim()?.lowercase() ?: ""
+                      val d = n.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+                      if (t.startsWith("subscribe")) onPage = true
+                      if (d.startsWith("subscribe") || d.startsWith("unsubscribe")) {
+                          onPage = true
+                          if (wanted.any { d.contains(it) }) subHit = true
+                      }
+                      if (t.isNotEmpty() && t.length < 80) seen.add(t.removePrefix("@"))
+                      if (d.isNotEmpty() && d.length < 80) seen.add(d.removePrefix("@"))
+                      false
+                  }
+                  return subHit || (onPage && seen.any { it in wanted })
+              }
+
+              // Pressing Back on a video only shrinks it into the mini player (audio keeps playing),
+              // so try to close the mini player first.
+              private fun closeMini(root: AccessibilityNodeInfo): Boolean {
+                  var done = false
+                  walk(root, 0) { n ->
+                      val id = n.viewIdResourceName ?: ""
+                      val d = n.contentDescription?.toString()?.lowercase() ?: ""
+                      if (d.contains("close miniplayer") || id.contains("miniplayer_close")) {
+                          var x: AccessibilityNodeInfo? = n
+                          var depth = 0
+                          while (x != null && depth < 4) {
+                              if (x.isClickable && x.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                  done = true
+                                  break
+                              }
+                              x = x.parent
+                              depth++
+                          }
+                      }
+                      done
+                  }
+                  return done
+              }
+
+              private fun touchesUs(root: AccessibilityNodeInfo): Boolean = walk(root, 0) { n ->
+                  val t = (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")
+                  t.contains("kidguard", true) || t.contains("device admin", true)
+              }
+
+              private fun record(root: AccessibilityNodeInfo) {
+                  val sb = StringBuilder()
+                  var count = 0
+                  walk(root, 0) { n ->
+                      val id = (n.viewIdResourceName ?: "").substringAfter(":id/")
+                      val t = n.text?.toString()?.take(40) ?: ""
+                      val d = n.contentDescription?.toString()?.take(40) ?: ""
+                      if ((id.isNotEmpty() || t.isNotEmpty() || d.isNotEmpty()) && count < 150) {
+                          sb.append(id).append(" | ").append(t).append(" | ").append(d).append('\n')
+                          count++
+                      }
+                      count >= 150
+                  }
+                  val s = sb.toString()
+                  if (s != lastDbg) {
+                      lastDbg = s
+                      Store.setDebugText(this, s)
+                  }
+              }
+
+              private fun kick(goHome: Boolean) {
+                  val now = System.currentTimeMillis()
+                  if (now - lastAct < 600) return
+                  lastAct = now
+                  recent.add(now)
+                  recent.removeAll { now - it > 4000 }
+                  if (goHome || recent.size >= 3) {
+                      performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                      recent.clear()
+                  } else {
+                      performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                  }
+              }
+          }
+          KGEOF
+          mkdir -p app/src/main/java/com/kidguard/app
+          cat > app/src/main/java/com/kidguard/app/MainActivity.kt <<'KGEOF'
+          package com.kidguard.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.admin.DevicePolicyManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private val accent = Color.parseColor("#1A73E8")
+              private val ink = Color.parseColor("#1F2933")
+              private val muted = Color.parseColor("#6B7785")
+              private val bg = Color.parseColor("#F3F5F8")
+              private val line = Color.parseColor("#E2E6EB")
+              private val green = Color.parseColor("#1E9E5A")
+              private val red = Color.parseColor("#D93025")
+
+              private lateinit var lockBtn: TextView
+              private lateinit var tabs: LinearLayout
+              private lateinit var body: LinearLayout
+              private var tab = 0
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = accent
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(bg)
+                  }
+
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(accent)
+                      setPadding(dp(20), dp(14), dp(20), dp(14))
+                  }
+                  header.addView(tv("KidGuard", 20f, Color.WHITE, true).apply {
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  })
+                  lockBtn = tv("Lock", 15f, Color.WHITE, true).apply {
+                      background = shape(Color.parseColor("#4A90F0"), 20)
+                      setPadding(dp(16), dp(6), dp(16), dp(6))
+                      setOnClickListener {
+                          Store.lock(this@MainActivity)
+                          render()
+                      }
+                  }
+                  header.addView(lockBtn)
+                  root.addView(header)
+
+                  tabs = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setBackgroundColor(Color.WHITE)
+                  }
+                  root.addView(tabs)
+
+                  val sv = ScrollView(this)
+                  body = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(16), dp(16), dp(16))
+                  }
+                  sv.addView(body)
+                  root.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  render()
+              }
+
+              // ---------- small helpers ----------
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun shape(color: Int, r: Int = 12, stroke: Int = 0): GradientDrawable =
+                  GradientDrawable().apply {
+                      setColor(color)
+                      cornerRadius = dp(r).toFloat()
+                      if (stroke != 0) setStroke(dp(1), stroke)
+                  }
+
+              private fun tv(s: String, size: Float = 15f, color: Int = ink, bold: Boolean = false) =
+                  TextView(this).apply {
+                      text = s
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) setTypeface(typeface, Typeface.BOLD)
+                  }
+
+              private fun button(s: String, primary: Boolean = true, f: () -> Unit) = Button(this).apply {
+                  text = s
+                  setAllCaps(false)
+                  textSize = 15f
+                  setTextColor(if (primary) Color.WHITE else accent)
+                  background = shape(if (primary) accent else Color.WHITE, 10, if (primary) 0 else accent)
+                  stateListAnimator = null
+                  layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply {
+                      setMargins(0, dp(6), 0, dp(6))
+                  }
+                  setOnClickListener { f() }
+              }
+
+              private fun field(hint: String) = EditText(this).apply {
+                  this.hint = hint
+                  textSize = 16f
+                  setTextColor(ink)
+                  background = shape(Color.WHITE, 10, line)
+                  setPadding(dp(14), dp(12), dp(14), dp(12))
+                  setSingleLine()
+              }
+
+              private fun card() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  background = shape(Color.WHITE, 14, line)
+                  setPadding(dp(16), dp(14), dp(16), dp(14))
+                  layoutParams = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { setMargins(0, 0, 0, dp(12)) }
+              }
+
+              private fun statusRow(name: String, hint: String, on: Boolean): View {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(8), 0, dp(8))
+                  }
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  col.addView(tv(name, 16f, ink, true))
+                  col.addView(tv(hint, 13f, muted))
+                  val pill = tv(if (on) "ON" else "OFF", 13f, Color.WHITE, true).apply {
+                      background = shape(if (on) green else red, 20)
+                      setPadding(dp(14), dp(5), dp(14), dp(5))
+                  }
+                  row.addView(col)
+                  row.addView(pill)
+                  return row
+              }
+
+              private fun adminOn(): Boolean {
+                  val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                  return dpm.isAdminActive(ComponentName(this, AdminReceiver::class.java))
+              }
+
+              private fun accessibilityOn(): Boolean {
+                  val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+                  return s.contains(packageName)
+              }
+
+              // ---------- screens ----------
+              private fun render() {
+                  body.removeAllViews()
+                  tabs.removeAllViews()
+                  val hasPin = Store.hasPin(this)
+                  val ready = hasPin && Store.isUnlocked(this)
+                  lockBtn.visibility = if (ready) View.VISIBLE else View.GONE
+                  tabs.visibility = if (ready) View.VISIBLE else View.GONE
+                  if (!hasPin) { pinScreen(true); return }
+                  if (!ready) { pinScreen(false); return }
+                  listOf("Setup", "Blocking", "Help").forEachIndexed { i, n -> tabs.addView(tabItem(n, i)) }
+                  when (tab) {
+                      0 -> setupTab()
+                      1 -> blockTab()
+                      else -> helpTab()
+                  }
+              }
+
+              private fun tabItem(name: String, i: Int): View {
+                  val sel = tab == i
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      setOnClickListener {
+                          tab = i
+                          render()
+                      }
+                  }
+                  col.addView(tv(name, 15f, if (sel) accent else muted, sel).apply {
+                      gravity = Gravity.CENTER
+                      setPadding(0, dp(14), 0, dp(12))
+                  })
+                  col.addView(View(this).apply {
+                      setBackgroundColor(if (sel) accent else Color.TRANSPARENT)
+                      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
+                  })
+                  return col
+              }
+
+              private fun pinScreen(create: Boolean) {
+                  val c = card()
+                  c.addView(tv(if (create) "Create your PIN" else "Enter your PIN", 20f, ink, true))
+                  c.addView(tv(
+                      if (create) "4 to 6 digits. Write it down: you need it to change settings."
+                      else "Enter your PIN to change settings.", 14f, muted
+                  ).apply { setPadding(0, dp(4), 0, dp(12)) })
+                  val et = field("PIN").apply {
+                      inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  }
+                  c.addView(et)
+                  val msg = tv("", 14f, red).apply { setPadding(0, dp(8), 0, 0) }
+                  c.addView(msg)
+                  c.addView(button(if (create) "Save PIN" else "Unlock") {
+                      val p = et.text.toString()
+                      if (create) {
+                          if (p.length in 4..6) {
+                              Store.setPin(this, p)
+                              Store.unlock(this)
+                              render()
+                          } else msg.text = "PIN must be 4 to 6 digits"
+                      } else {
+                          if (Store.checkPin(this, p)) {
+                              Store.unlock(this)
+                              render()
+                          } else msg.text = "Wrong PIN"
+                      }
+                  })
+                  body.addView(c)
+              }
+
+              private fun setupTab() {
+                  val acc = accessibilityOn()
+                  val adm = adminOn()
+
+                  val s = card()
+                  s.addView(tv("STATUS", 12f, muted, true))
+                  s.addView(statusRow("Blocking", "Shorts and blocked channels", acc))
+                  s.addView(statusRow("Uninstall protection", "Keeps KidGuard installed", adm))
+                  body.addView(s)
+
+                  if (!acc) {
+                      val c = card()
+                      c.addView(tv("Step 1: Turn on blocking", 17f, ink, true))
+                      c.addView(tv("Find KidGuard under Installed apps and switch it on.", 14f, muted)
+                          .apply { setPadding(0, dp(4), 0, dp(8)) })
+                      c.addView(button("Open Accessibility settings") {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      })
+                      c.addView(tv("Says 'restricted setting'? Open App info, tap the three dots (top right), then 'Allow restricted settings'.", 13f, muted)
+                          .apply { setPadding(0, dp(8), 0, 0) })
+                      c.addView(button("Open App info", false) {
+                          startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
+                      })
+                      body.addView(c)
+                  }
+                  if (!adm) {
+                      val c = card()
+                      c.addView(tv(if (acc) "Step 2: Protect from uninstall" else "Step 2 (after testing): Protect from uninstall", 17f, ink, true))
+                      c.addView(tv("KidGuard can't be uninstalled until you turn this off.", 14f, muted)
+                          .apply { setPadding(0, dp(4), 0, dp(8)) })
+                      c.addView(button("Turn on uninstall protection") {
+                          val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                          i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, ComponentName(this, AdminReceiver::class.java))
+                          i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Stops KidGuard from being uninstalled.")
+                          startActivity(i)
+                      })
+                      body.addView(c)
+                  }
+                  if (acc && adm) {
+                      body.addView(tv("All set. KidGuard is protecting this phone.", 15f, green, true))
+                  }
+              }
+
+              private fun blockTab() {
+                  val s = card()
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  col.addView(tv("Block YouTube Shorts", 16f, ink, true))
+                  col.addView(tv("Sends him back out whenever Shorts opens", 13f, muted))
+                  row.addView(col)
+                  row.addView(Switch(this).apply {
+                      isChecked = Store.blockShorts(this@MainActivity)
+                      setOnCheckedChangeListener { _, v -> Store.setBlockShorts(this@MainActivity, v) }
+                  })
+                  s.addView(row)
+                  body.addView(s)
+
+                  val c = card()
+                  c.addView(tv("Blocked channels", 16f, ink, true))
+                  c.addView(tv("Type the channel name exactly as YouTube shows it.", 13f, muted)
+                      .apply { setPadding(0, dp(2), 0, dp(10)) })
+                  val add = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val et = field("Channel name").apply {
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  add.addView(et)
+                  add.addView(Button(this).apply {
+                      text = "Add"
+                      setAllCaps(false)
+                      setTextColor(Color.WHITE)
+                      background = shape(accent, 10)
+                      stateListAnimator = null
+                      setPadding(dp(20), 0, dp(20), 0)
+                      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+                          setMargins(dp(8), 0, 0, 0)
+                      }
+                      setOnClickListener {
+                          val n = et.text.toString().trim()
+                          if (n.isNotEmpty()) {
+                              val list = Store.channels(this@MainActivity).toMutableList()
+                              if (list.none { it.equals(n, true) }) list.add(n)
+                              Store.setChannels(this@MainActivity, list.joinToString("\n"))
+                              render()
+                          }
+                      }
+                  })
+                  c.addView(add)
+                  val all = Store.channels(this)
+                  for (name in all) c.addView(channelRow(name))
+                  if (all.isEmpty()) {
+                      c.addView(tv("No channels blocked yet.", 14f, muted).apply { setPadding(0, dp(12), 0, 0) })
+                  }
+                  body.addView(c)
+              }
+
+              private fun channelRow(name: String): View {
+                  val r = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, dp(10), 0, dp(10))
+                  }
+                  r.addView(tv(name, 15f, ink).apply {
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  })
+                  r.addView(tv("Remove", 14f, red, true).apply {
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      setOnClickListener {
+                          val list = Store.channels(this@MainActivity).filter { !it.equals(name, true) }
+                          Store.setChannels(this@MainActivity, list.joinToString("\n"))
+                          render()
+                      }
+                  })
+                  return r
+              }
+
+              private fun helpTab() {
+                  val d = card()
+                  d.addView(tv("Channel not being blocked?", 16f, ink, true))
+                  d.addView(tv("Open the video in YouTube, come back here, tap 'Show info', and send a screenshot of it.", 14f, muted)
+                      .apply { setPadding(0, dp(4), 0, dp(8)) })
+                  d.addView(button("Show info", false) {
+                      val t = TextView(this).apply {
+                          text = Store.debugText(this@MainActivity)
+                          textSize = 11f
+                          setTextIsSelectable(true)
+                          setPadding(30, 30, 30, 30)
+                      }
+                      val sv = ScrollView(this)
+                      sv.addView(t)
+                      AlertDialog.Builder(this).setView(sv).setPositiveButton("Close", null).show()
+                  })
+                  body.addView(d)
+
+                  val f = card()
+                  f.addView(tv("Forgot your PIN?", 16f, ink, true))
+                  f.addView(tv("Restart the phone in Safe Mode (hold Power, then hold 'Power off', tap Safe mode). Blocking is off there, so you can remove Device Admin and uninstall KidGuard.", 14f, muted)
+                      .apply { setPadding(0, dp(4), 0, 0) })
+                  body.addView(f)
+              }
+          }
+          KGEOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_fg.xml <<'KGEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M54,28 L76,36 L76,54 C76,67 66,76 54,81 C42,76 32,67 32,54 L32,36 Z" />
+              <path
+                  android:strokeColor="#1A73E8"
+                  android:strokeWidth="5"
+                  android:strokeLineCap="round"
+                  android:strokeLineJoin="round"
+                  android:pathData="M44,54 L52,62 L66,46" />
+          </vector>
+          KGEOF
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'KGEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          KGEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'KGEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_desc">KidGuard blocks YouTube Shorts and chosen channels, and protects itself from being switched off.</string>
+              <color name="ic_bg">#1A73E8</color>
+          </resources>
+          KGEOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'KGEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="100"
+              android:description="@string/service_desc" />
+          KGEOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/device_admin.xml <<'KGEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies>
+                  <force-lock />
+              </uses-policies>
+          </device-admin>
+          KGEOF
+          cat > build.gradle <<'KGEOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          KGEOF
+          cat > gradle.properties <<'KGEOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          KGEOF
+          cat > kidguard.jks.b64 <<'KGEOF'
+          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
+          oArKAgInEA==
+          KGEOF
+          base64 -d kidguard.jks.b64 > kidguard.jks
+          cat > settings.gradle <<'KGEOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "KidGuard"
+          include(":app")
+          KGEOF
+
+      - name: Build APK
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk KidGuard.apk
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: KidGuard build ${{ github.run_number }}
+          files: KidGuard.apk
